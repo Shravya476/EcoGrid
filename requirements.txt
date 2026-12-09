@@ -9,3 +9,4 @@ pyresample
 boto3
 python-dotenv
 gunicorn
+firebase-admin
