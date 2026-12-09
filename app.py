@@ -13,8 +13,31 @@ import matplotlib.pyplot as plt
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 from dotenv import load_dotenv
+import firebase_admin
+from firebase_admin import credentials, firestore
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
+
+# ---------------- Firebase Firestore ----------------
+FIRESTORE_DB = None
+
+try:
+    firebase_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON")
+    if firebase_json:
+        firebase_info = json.loads(firebase_json)
+        try:
+            firebase_admin.get_app()
+        except ValueError:
+            cred = credentials.Certificate(firebase_info)
+            firebase_admin.initialize_app(cred)
+
+        FIRESTORE_DB = firestore.client()
+        print("Firebase Firestore connected successfully!")
+    else:
+        print("Firebase credentials not found.")
+except Exception as e:
+    print(f"Firebase connection failed: {e}")
+
 
 import train_models
 import cloud_live
