@@ -1,114 +1,96 @@
-            item["name"] = item["custom_name"]
-            item["description"] = "Custom appliance entered by you"
-        item["hours"] = hours
-        item["energy"] = item["watts"] / 1000.0 * hours
-        custom_total += item["energy"]
-    ctx["appliance_total"] = custom_total
-    ctx["plan_ready"] = True
-    plan = {a["key"]: {"name": a["name"], "watts": a["watts"], "hours": a["hours"],
-                       "essential": a["essential"], "energy_kwh": a["energy"]} for a in appliances}
-    with db() as con:
-        con.execute("""INSERT INTO consumption_profiles
-            (username,monthly_bill,monthly_units,tariff,system_kw,appliance_plan_json,updated_at)
-            VALUES(?,?,?,?,?,?,?) ON CONFLICT(username) DO UPDATE SET
-            monthly_bill=excluded.monthly_bill,monthly_units=excluded.monthly_units,
-            tariff=excluded.tariff,system_kw=excluded.system_kw,
-            appliance_plan_json=excluded.appliance_plan_json,updated_at=excluded.updated_at""",
-            (session["user"], ctx["monthly_bill"] or None, ctx["monthly_units"] or None,
-             float(ctx["tariff"] or 8), float(ctx["system_kw"] or 5), json.dumps(plan),
-             datetime.now(timezone.utc).isoformat()))
+"""EcoGrid AI - solar generation and energy consumption forecasting app (Flask)."""
+import os, io, json, base64, sqlite3, urllib.request, urllib.parse, re, secrets, hashlib, smtplib, time, threading
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from functools import wraps
 
-    try:
-        system_kw = float(request.args.get("system_kw", "5"))
-        if not (0.1 <= system_kw <= 100000):
-            raise ValueError("Enter a solar system size between 0.1 and 100000 kW.")
-        loc = dict(current_loc())
-        loc["kw"] = system_kw
-        solar = generation_for(day, loc)
-        generation_kwh = float(np.sum(solar["expected"]))
-        ctx["generation_kwh"] = generation_kwh
-        ctx["system_kw"] = system_kw
-        ctx["energy_balance"] = generation_kwh - custom_total
-        ctx["shortage_kwh"] = max(0.0, custom_total - generation_kwh)
+import numpy as np
+import pandas as pd
+import joblib
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify
+from werkzeug.security import generate_password_hash, check_password_hash
+from dotenv import load_dotenv
+import firebase_admin
+from firebase_admin import credentials, firestore
 
-        # Reduce flexible loads first. Essential appliances are never recommended to stop.
-        reducible_order = ["ev", "heater", "washer", "tv", "ac"]
-        remaining = ctx["shortage_kwh"]
-        suggestions = []
-        by_key = {a["key"]: a for a in appliances}
-        for key in reducible_order:
-            item = by_key[key]
-            if remaining <= 0.01 or item["hours"] <= 0:
-                continue
-            kw = item["watts"] / 1000.0
-            reduce_hours = min(item["hours"], remaining / kw)
-            saved = reduce_hours * kw
-            if saved > 0.01:
-                suggestions.append({"name": item["name"], "hours": reduce_hours, "saved": saved,
-                                    "description": item["description"]})
-                remaining -= saved
-        ctx["suggestions"] = suggestions
-        ctx["uncovered_shortage"] = max(0.0, remaining)
-        ctx["generation_mode"] = solar["mode"]
-        save_forecast(session["user"], "consumption_plan", current_loc(), day.date().isoformat(),
-                      24, generation_kwh, consumption=custom_total, capacity=system_kw,
-                      details={"appliances": plan, "shortage_kwh": ctx["shortage_kwh"],
-                               "uncovered_shortage_kwh": ctx["uncovered_shortage"]})
-    except Exception as e:
-        ctx["generation_error"] = str(e)[:220]
-        ctx["suggestions"] = []
-        ctx["uncovered_shortage"] = None
-    return render_template("consumption.html", **ctx)
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 
-@app.route("/api/profile")
-@login_required
-def api_profile():
-    """Return the signed-in user's saved EcoGrid settings and location."""
-    with db() as con:
-        settings = con.execute("SELECT * FROM user_settings WHERE username=?", (session["user"],)).fetchone()
-        location = con.execute("SELECT name,lat,lon,updated_at FROM user_locations WHERE username=?", (session["user"],)).fetchone()
-        consumption = con.execute("SELECT monthly_bill,monthly_units,tariff,system_kw,appliance_plan_json,updated_at FROM consumption_profiles WHERE username=?", (session["user"],)).fetchone()
-    return jsonify({"ok": True, "username": session["user"],
-                    "plant": dict(settings) if settings else None,
-                    "location": dict(location) if location else None,
-                    "consumption": dict(consumption) if consumption else None})
+# ---------------- Firebase Firestore ----------------
+FIRESTORE_DB = None
+
+try:
+    firebase_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON")
+    if firebase_json:
+        firebase_info = json.loads(firebase_json)
+        try:
+            firebase_admin.get_app()
+        except ValueError:
+            cred = credentials.Certificate(firebase_info)
+            firebase_admin.initialize_app(cred)
+
+        FIRESTORE_DB = firestore.client()
+        print("Firebase Firestore connected successfully!")
+    else:
+        print("Firebase credentials not found.")
+except Exception as e:
+    print(f"Firebase connection failed: {e}")
 
 
-@app.route("/api/history")
-@login_required
-def api_history():
-    """Return recent saved forecast records for the signed-in user only."""
-    try:
-        limit = min(100, max(1, int(request.args.get("limit", "20"))))
-    except ValueError:
-        limit = 20
-    with db() as con:
-        rows = con.execute("""SELECT id,forecast_type,location_name,latitude,longitude,forecast_date,
-            horizon_hours,generation_kwh,consumption_kwh,energy_balance_kwh,capacity_kw,created_at
-            FROM forecast_history WHERE username=? ORDER BY id DESC LIMIT ?""",
-            (session["user"], limit)).fetchall()
-    return jsonify({"ok": True, "records": [dict(r) for r in rows]})
+import train_models
+import cloud_live
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# IMPORTANT: On Render, attach a persistent disk mounted at /var/data and set
+# ECOGRID_DB_PATH=/var/data/ecogrid.db in the service environment.
+# Locally, the database remains beside app.py unless ECOGRID_DB_PATH is set.
+_default_db_dir = "/var/data" if os.path.isdir("/var/data") and os.environ.get("RENDER") else HERE
+DB_PATH = os.path.abspath(os.environ.get("ECOGRID_DB_PATH", os.path.join(_default_db_dir, "users.db")))
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "ecogrid-fresh-session-2026-10-27")
+# New cookie name intentionally invalidates any old browser login session from earlier builds.
+app.config["SESSION_COOKIE_NAME"] = "ecogrid_session_v2"
+
+# ---------------- Weather forecast cache ----------------
+# Persistent cache prevents repeated Open-Meteo calls across requests/restarts.
+# Reuse fresh data for 30 minutes and stale data for up to 24 hours during outages.
+_WEATHER_CACHE = {}
+_WEATHER_CACHE_LOCK = threading.Lock()
+_WEATHER_KEY_LOCKS = {}
+_WEATHER_CACHE_TTL = 1800
+_WEATHER_CACHE_STALE_TTL = 86400
+_WEATHER_429_COOLDOWN = 900
 
 
-@app.route("/cloud-monitoring")
-@login_required
-def cloud_monitoring():
-    loc = current_loc()
-    session["loc"] = loc
-    coverage = cloud_live.coverage(loc["lat"], loc["lon"])
-    return render_template("cloud_monitoring.html", loc=loc, coverage=coverage)
+# ---------------- Settings ----------------
+REF_LAT, REF_LON = -23.76, 133.87         # approximate location of the reference solar plant (Alice Springs)
+LOCAL_OFFSET = timedelta(hours=9, minutes=30)     # Alice Springs time (used for the reference plant's own data)
+CAPACITY_KWH, MAX_POWER_KW, EFFICIENCY, MIN_SOC = 60.0, 15.0, 0.95, 0.10      # battery assumptions
+DEMAND_SHARE = 0.60
+LOW_OUTPUT = 0.60
+SUN_WEAKER, SUN_STRONGER = 0.15, 0.15     # forecast uncertainty band (assumption, not measured plant error)
+DEMO_START = pd.Timestamp("2015-09-04")   # first date the generation model never saw (plus 3 days of history)
+DEMAND_DEMO_START = pd.Timestamp("2018-07-01")
+
+# ---------------- Data and models ----------------
+train_models.ensure_models()
+SOLAR = train_models.load_solar()
+DEMAND = train_models.load_demand()
+DEM = joblib.load(os.path.join(train_models.MODELS, "demand_model.joblib"))
+SCALE = DEMAND_SHARE * SOLAR["Active_Power"].mean() / DEMAND["Demand_MW"].mean()      # MW -> plant kW
+REF_PEAK = round(float(SOLAR["Active_Power"].max()), 1)                                # reference plant's highest recorded output (kW)
+DEFAULT_LOC = {"name": "Reference plant, Alice Springs (Australia)", "lat": REF_LAT, "lon": REF_LON,
+               "kw": REF_PEAK, "reference": True, "offset": int(LOCAL_OFFSET.total_seconds()),
+               "plant_type": "monocrystalline", "mounting": "fixed",
+               "plant_status": "existing", "plant_type_known": True, "mounting_known": True}
 
 
-@app.route("/api/cloud")
-@login_required
-def api_cloud():
-    try:
-        loc = session.get("loc") or DEFAULT_LOC
-        return jsonify(cloud_live.get_outlook(lat=loc["lat"], lon=loc["lon"], offset_seconds=loc.get("offset"),
-                                              reference=loc["reference"], demo=request.args.get("demo") == "1"))
-    except Exception as e:
-        return jsonify({"ok": False, "message": "Cloud outlook failed: " + str(e)[:150]})
+def recommend_capacity(monthly_bill, available_area=None, purpose="home"):
+    """Give a simple planning estimate when the user does not know plant kW.
 
-
-if __name__ == "__main__":
-    app.run(debug=True)
+    This is deliberately a planning estimate, not a quotation or engineering design.
+    It converts an approximate monthly electricity bill to energy use, then assumes
+    about 3.8 peak-sun-hours/day and 80% overall system performance.
