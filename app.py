@@ -1,4 +1,4 @@
-            item["name"] = item["custom_name"]
+item["name"] = item["custom_name"]
             item["description"] = "Custom appliance entered by you"
         item["hours"] = hours
         item["energy"] = item["watts"] / 1000.0 * hours
