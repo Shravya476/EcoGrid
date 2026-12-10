@@ -13,14 +13,42 @@ import matplotlib.pyplot as plt
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 from dotenv import load_dotenv
+import firebase_admin
+from firebase_admin import credentials, firestore
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
+
+# ---------------- Firebase Firestore ----------------
+FIRESTORE_DB = None
+
+try:
+    firebase_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON")
+    if firebase_json:
+        firebase_info = json.loads(firebase_json)
+        try:
+            firebase_admin.get_app()
+        except ValueError:
+            cred = credentials.Certificate(firebase_info)
+            firebase_admin.initialize_app(cred)
+
+        FIRESTORE_DB = firestore.client()
+        print("Firebase Firestore connected successfully!")
+    else:
+        print("Firebase credentials not found.")
+except Exception as e:
+    print(f"Firebase connection failed: {e}")
+
 
 import train_models
 import cloud_live
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("ECOGRID_DB_PATH", os.path.join(HERE, "users.db"))
+# IMPORTANT: On Render, attach a persistent disk mounted at /var/data and set
+# ECOGRID_DB_PATH=/var/data/ecogrid.db in the service environment.
+# Locally, the database remains beside app.py unless ECOGRID_DB_PATH is set.
+_default_db_dir = "/var/data" if os.path.isdir("/var/data") and os.environ.get("RENDER") else HERE
+DB_PATH = os.path.abspath(os.environ.get("ECOGRID_DB_PATH", os.path.join(_default_db_dir, "users.db")))
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "ecogrid-fresh-session-2026-10-27")
 # New cookie name intentionally invalidates any old browser login session from earlier builds.
@@ -137,10 +165,9 @@ def init_db():
             username TEXT PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT NOT NULL,
             otp_hash TEXT NOT NULL, expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL)""")
-        # One-time fresh-start migration. Older EcoGrid builds could contain a
-        # pre-created demo account (such as Sravya). This clears those accounts
-        # exactly once for this release, then records the migration so real users
-        # created afterwards are not deleted on normal restarts.
+        # Migration metadata is retained for compatibility. Never delete users
+        # automatically during startup: a database restart/recreation must not
+        # trigger a destructive account reset.
         con.execute("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS user_locations (username TEXT PRIMARY KEY, name TEXT NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL, updated_at TEXT NOT NULL)")
         con.execute("""CREATE TABLE IF NOT EXISTS user_settings (
@@ -160,11 +187,7 @@ def init_db():
             consumption_kwh REAL, energy_balance_kwh REAL, capacity_kw REAL,
             details_json TEXT, created_at TEXT NOT NULL)""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_forecast_user_date ON forecast_history(username, forecast_date)")
-        row = con.execute("SELECT value FROM app_meta WHERE key = 'user_database_version'").fetchone()
-        if not row or row[0] != "fresh-users-v2":
-            con.execute("DELETE FROM users")
-            con.execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('user_database_version', 'fresh-users-v2')")
-            con.commit()
+        con.execute("INSERT OR IGNORE INTO app_meta (key, value) VALUES ('user_database_version', 'safe-users-v3')")
 
 
 init_db()
@@ -250,7 +273,7 @@ def fetch_weather_forecast(lat, lon):
         "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 3,
         "cell_selection": "nearest", "temperature_unit": "celsius",
         "wind_speed_unit": "kmh",
-        "current": "temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,cloud_cover,precipitation,weather_code,shortwave_radiation",
+        "current": "temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,cloud_cover,precipitation,weather_code",
         "hourly": hourly_fields + ",weather_code",
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,sunrise,sunset"
     }
@@ -307,6 +330,27 @@ def fetch_weather_forecast(lat, lon):
     current["hourly_wind"] = [float(x) for x in h["wind_speed_10m"]]
     current["hourly_precipitation"] = [float(x) for x in h["precipitation"]]
     current["hourly_weather_code"] = [int(x) for x in h.get("weather_code", [0] * len(h["time"]))]
+
+    # shortwave_radiation is an hourly Open-Meteo variable, not a supported
+    # current variable. Derive the current solar-radiation value from the
+    # hourly forecast point matching the current local forecast hour.
+    hourly_solar = [float(x) for x in h.get("shortwave_radiation", [])]
+    current_time = str(current.get("time", ""))
+    if hourly_solar and current_time and h.get("time"):
+        try:
+            current_hour = pd.Timestamp(current_time).floor("h")
+            hourly_index = pd.to_datetime(h["time"])
+            matching = np.where(hourly_index == current_hour)[0]
+            if len(matching):
+                solar_index = int(matching[0])
+            else:
+                solar_index = int(np.argmin(np.abs(hourly_index - current_hour)))
+            current["shortwave_radiation"] = hourly_solar[solar_index]
+        except Exception:
+            current["shortwave_radiation"] = 0.0
+    else:
+        current["shortwave_radiation"] = 0.0
+
     current["daily"] = daily_out
     result = (df, int(data.get("utc_offset_seconds", 0)), current)
     with _WEATHER_CACHE_LOCK:
@@ -659,10 +703,11 @@ def index():
 
 
 def send_registration_otp(recipient, otp):
-    """Send account-verification code through Brevo's HTTPS API.
+    """Send an account-verification code through Brevo's HTTPS API.
 
-    Render's free service may block outbound SMTP ports. Brevo's API uses
-    HTTPS (port 443), so this avoids the SMTP connection timeout.
+    Retry temporary gateway/network failures (such as HTTP 503 upstream
+    disconnects) a small number of times. Permanent request/configuration
+    errors are reported immediately.
     """
     api_key = os.environ.get("BREVO_API_KEY", "").strip()
     sender = os.environ.get("SMTP_EMAIL", "").strip()
@@ -684,25 +729,57 @@ def send_registration_otp(recipient, otp):
         ),
     }
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.brevo.com/v3/smtp/email",
-        data=data,
-        headers={
-            "accept": "application/json",
-            "api-key": api_key,
-            "content-type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=25) as response:
-            if response.status not in (200, 201, 202):
-                raise RuntimeError(f"Brevo email API returned HTTP {response.status}.")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:1000]
-        raise RuntimeError(f"Brevo email API rejected the request (HTTP {exc.code}): {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Could not reach Brevo over HTTPS: {exc.reason}") from exc
+    transient_http_statuses = {429, 500, 502, 503, 504}
+    max_attempts = 3
+    last_error = None
+
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(
+            "https://api.brevo.com/v3/smtp/email",
+            data=data,
+            headers={
+                "accept": "application/json",
+                "api-key": api_key,
+                "content-type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as response:
+                if response.status not in (200, 201, 202):
+                    raise RuntimeError(
+                        f"Brevo email API returned unexpected HTTP {response.status}."
+                    )
+                return
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            last_error = (
+                f"Brevo email API returned HTTP {exc.code}: {detail or exc.reason}"
+            )
+            if exc.code not in transient_http_statuses or attempt == max_attempts - 1:
+                raise RuntimeError(last_error) from exc
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            try:
+                delay = min(5, max(1, int(retry_after))) if retry_after else (1 + attempt * 2)
+            except (TypeError, ValueError):
+                delay = 1 + attempt * 2
+            app.logger.warning(
+                "Temporary Brevo HTTP %s error; retrying OTP email (attempt %s/%s) in %s seconds.",
+                exc.code, attempt + 1, max_attempts, delay
+            )
+            time.sleep(delay)
+        except urllib.error.URLError as exc:
+            last_error = f"Could not reach Brevo over HTTPS: {exc.reason}"
+            if attempt == max_attempts - 1:
+                raise RuntimeError(last_error) from exc
+            delay = 1 + attempt * 2
+            app.logger.warning(
+                "Temporary Brevo connection error; retrying OTP email (attempt %s/%s) in %s seconds.",
+                attempt + 1, max_attempts, delay
+            )
+            time.sleep(delay)
+
+    raise RuntimeError(last_error or "Could not send the verification email. Please try again.")
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -784,8 +861,12 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
+        # Accept either the registered username or email address at login.
         with db() as con:
-            row = con.execute("SELECT * FROM users WHERE lower(username) = ?", (username.lower(),)).fetchone()
+            row = con.execute(
+                "SELECT * FROM users WHERE lower(username) = ? OR lower(email) = ? LIMIT 1",
+                (username.lower(), username.lower())
+            ).fetchone()
         if row and check_password_hash(row["password_hash"], password):
             session.clear()
             session["user"] = row["username"]
@@ -892,6 +973,7 @@ def home():
                 "updated": current.get("weather_generated_at", "")
             }
         except Exception as e:
+            print(f"[EcoGrid weather] Failed to fetch weather for {saved.get('name')}: {e}")
             weather = None
         try:
             loc = dict(session.get("loc") or DEFAULT_LOC)
@@ -1252,4 +1334,47 @@ def api_profile():
         settings = con.execute("SELECT * FROM user_settings WHERE username=?", (session["user"],)).fetchone()
         location = con.execute("SELECT name,lat,lon,updated_at FROM user_locations WHERE username=?", (session["user"],)).fetchone()
         consumption = con.execute("SELECT monthly_bill,monthly_units,tariff,system_kw,appliance_plan_json,updated_at FROM consumption_profiles WHERE username=?", (session["user"],)).fetchone()
-    return jsonify({"ok": True, "username": session["user
+    return jsonify({"ok": True, "username": session["user"],
+                    "plant": dict(settings) if settings else None,
+                    "location": dict(location) if location else None,
+                    "consumption": dict(consumption) if consumption else None})
+
+
+@app.route("/api/history")
+@login_required
+def api_history():
+    """Return recent saved forecast records for the signed-in user only."""
+    try:
+        limit = min(100, max(1, int(request.args.get("limit", "20"))))
+    except ValueError:
+        limit = 20
+    with db() as con:
+        rows = con.execute("""SELECT id,forecast_type,location_name,latitude,longitude,forecast_date,
+            horizon_hours,generation_kwh,consumption_kwh,energy_balance_kwh,capacity_kw,created_at
+            FROM forecast_history WHERE username=? ORDER BY id DESC LIMIT ?""",
+            (session["user"], limit)).fetchall()
+    return jsonify({"ok": True, "records": [dict(r) for r in rows]})
+
+
+@app.route("/cloud-monitoring")
+@login_required
+def cloud_monitoring():
+    loc = current_loc()
+    session["loc"] = loc
+    coverage = cloud_live.coverage(loc["lat"], loc["lon"])
+    return render_template("cloud_monitoring.html", loc=loc, coverage=coverage)
+
+
+@app.route("/api/cloud")
+@login_required
+def api_cloud():
+    try:
+        loc = session.get("loc") or DEFAULT_LOC
+        return jsonify(cloud_live.get_outlook(lat=loc["lat"], lon=loc["lon"], offset_seconds=loc.get("offset"),
+                                              reference=loc["reference"], demo=request.args.get("demo") == "1"))
+    except Exception as e:
+        return jsonify({"ok": False, "message": "Cloud outlook failed: " + str(e)[:150]})
+
+
+if __name__ == "__main__":
+    app.run(debug=True)
