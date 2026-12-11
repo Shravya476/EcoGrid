@@ -58,9 +58,11 @@ app.config["SESSION_COOKIE_NAME"] = "ecogrid_session_v2"
 # Cache successful Open-Meteo responses for 10 minutes. If the service
 # temporarily fails (including HTTP 429), reuse the last response for up to 6 hours.
 _WEATHER_CACHE = {}
-_WEATHER_CACHE_LOCK = threading.Lock()
-_WEATHER_CACHE_TTL = 600
-_WEATHER_CACHE_STALE_TTL = 21600
+_WEATHER_FAILURE_CACHE = {}
+_WEATHER_CACHE_LOCK = threading.RLock()
+_WEATHER_CACHE_TTL = 1800          # reuse successful forecasts for 30 minutes
+_WEATHER_CACHE_STALE_TTL = 86400   # allow last good forecast for up to 24 hours
+_WEATHER_FAILURE_TTL = 300         # do not hammer the API after HTTP 429
 
 
 # ---------------- Settings ----------------
@@ -265,6 +267,17 @@ def fetch_weather_forecast(lat, lon):
             old = cached["result"]
             return old[0].copy(), old[1], dict(old[2])
 
+        # If Open-Meteo has recently rate-limited this location, use the last
+        # successful forecast (if one exists) and avoid sending another request.
+        failed_at = _WEATHER_FAILURE_CACHE.get(cache_key)
+        if failed_at and now - failed_at < _WEATHER_FAILURE_TTL:
+            if cached and now - cached["saved_at"] <= _WEATHER_CACHE_STALE_TTL:
+                old = cached["result"]
+                return old[0].copy(), old[1], dict(old[2])
+            raise RuntimeError(
+                "Weather provider is temporarily rate-limiting requests. Please try again in a few minutes."
+            )
+
     hourly_fields = (
         "temperature_2m,relative_humidity_2m,wind_speed_10m,cloud_cover,"
         "shortwave_radiation,direct_normal_irradiance,diffuse_radiation,precipitation"
@@ -279,15 +292,20 @@ def fetch_weather_forecast(lat, lon):
     }
     params = urllib.parse.urlencode(base_params)
     try:
-        with urllib.request.urlopen("https://api.open-meteo.com/v1/forecast?" + params, timeout=20) as r:
+        req = urllib.request.Request(
+            "https://api.open-meteo.com/v1/forecast?" + params,
+            headers={"User-Agent": "EcoGridAI/1.0 (solar weather forecasting app)", "Accept": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
             data = json.load(r)
-    except Exception:
+    except Exception as exc:
         with _WEATHER_CACHE_LOCK:
+            _WEATHER_FAILURE_CACHE[cache_key] = time.time()
             cached = _WEATHER_CACHE.get(cache_key)
             if cached and time.time() - cached["saved_at"] <= _WEATHER_CACHE_STALE_TTL:
                 old = cached["result"]
                 return old[0].copy(), old[1], dict(old[2])
-        raise
+        raise exc
 
     h = data["hourly"]
     idx = pd.to_datetime(h["time"])
@@ -355,6 +373,7 @@ def fetch_weather_forecast(lat, lon):
     result = (df, int(data.get("utc_offset_seconds", 0)), current)
     with _WEATHER_CACHE_LOCK:
         _WEATHER_CACHE[cache_key] = {"saved_at": time.time(), "result": result}
+        _WEATHER_FAILURE_CACHE.pop(cache_key, None)
     return df.copy(), result[1], dict(current)
 
 
