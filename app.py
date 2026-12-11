@@ -1276,6 +1276,21 @@ def generation():
     return render_template("generation.html", **ctx)
 
 
+@app.route("/api/cloud")
+@login_required
+def api_cloud():
+    """Live satellite cloud outlook for the chosen place."""
+    loc = current_loc()
+    try:
+        result = cloud_live.get_outlook(
+            lat=loc["lat"], lon=loc["lon"], offset_seconds=loc.get("offset"),
+            reference=loc.get("reference", False), demo=request.args.get("demo") == "1")
+    except Exception as e:
+        app.logger.warning("Cloud outlook failed: %s", e)
+        result = {"ok": False, "message": "Could not get the cloud outlook right now."}
+    return jsonify(result)
+
+
 @app.route("/api/reverse-geocode")
 @login_required
 def api_reverse_geocode():
