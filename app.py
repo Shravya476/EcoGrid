@@ -257,124 +257,285 @@ def hours_of(day):
     return pd.date_range(pd.Timestamp(day), periods=24, freq="h")
 
 
+
 def fetch_weather_forecast(lat, lon):
-    """Fetch a forecast with caching and a stale-data fallback for rate limits."""
+    """Fetch current weather and 5-day forecast from OpenWeatherMap."""
     cache_key = (round(float(lat), 3), round(float(lon), 3))
     now = time.time()
+
     with _WEATHER_CACHE_LOCK:
         cached = _WEATHER_CACHE.get(cache_key)
+
         if cached and now - cached["saved_at"] <= _WEATHER_CACHE_TTL:
             old = cached["result"]
             return old[0].copy(), old[1], dict(old[2])
 
-        # If Open-Meteo has recently rate-limited this location, use the last
-        # successful forecast (if one exists) and avoid sending another request.
         failed_at = _WEATHER_FAILURE_CACHE.get(cache_key)
         if failed_at and now - failed_at < _WEATHER_FAILURE_TTL:
             if cached and now - cached["saved_at"] <= _WEATHER_CACHE_STALE_TTL:
                 old = cached["result"]
                 return old[0].copy(), old[1], dict(old[2])
+
             raise RuntimeError(
-                "Weather provider is temporarily rate-limiting requests. Please try again in a few minutes."
+                "Weather service temporarily unavailable. Please try again later."
             )
 
-    hourly_fields = (
-        "temperature_2m,relative_humidity_2m,wind_speed_10m,cloud_cover,"
-        "shortwave_radiation,direct_normal_irradiance,diffuse_radiation,precipitation"
-    )
-    base_params = {
-        "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 3,
-        "cell_selection": "nearest", "temperature_unit": "celsius",
-        "wind_speed_unit": "kmh",
-        "current": "temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,cloud_cover,precipitation,weather_code",
-        "hourly": hourly_fields + ",weather_code",
-        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,sunrise,sunset"
-    }
-    params = urllib.parse.urlencode(base_params)
-    try:
-        req = urllib.request.Request(
-            "https://api.open-meteo.com/v1/forecast?" + params,
-            headers={"User-Agent": "EcoGridAI/1.0 (solar weather forecasting app)", "Accept": "application/json"}
+    api_key = os.environ.get("WEATHER_API_KEY", "").strip()
+
+    if not api_key:
+        raise RuntimeError(
+            "Weather API key is missing. Add WEATHER_API_KEY in Render Environment."
         )
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = json.load(r)
+
+    def get_weather(url):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "EcoGridAI/1.0",
+                "Accept": "application/json"
+            }
+        )
+
+        with urllib.request.urlopen(req, timeout=25) as response:
+            result = json.load(response)
+
+        if result.get("cod") not in (None, 200, "200"):
+            raise RuntimeError(
+                "OpenWeatherMap error: " + str(result.get("message", "Unknown error"))
+            )
+
+        return result
+
+    try:
+        common = {
+            "lat": float(lat),
+            "lon": float(lon),
+            "appid": api_key
+        }
+
+        query = urllib.parse.urlencode(common)
+
+        # Current weather
+        current_data = get_weather(
+            "https://api.openweathermap.org/data/2.5/weather?" + query
+        )
+
+        # Free 5-day forecast, available in 3-hour intervals
+        forecast_data = get_weather(
+            "https://api.openweathermap.org/data/2.5/forecast?" + query
+        )
+
+        entries = forecast_data.get("list", [])
+
+        if not entries:
+            raise RuntimeError("OpenWeatherMap returned an empty forecast.")
+
+        offset = int(
+            forecast_data.get("city", {}).get("timezone", 0)
+        )
+
+        # Convert UTC timestamps into local time.
+        local_times = [
+            datetime.fromtimestamp(
+                int(item["dt"]), timezone.utc
+            ).replace(tzinfo=None) + timedelta(seconds=offset)
+            for item in entries
+        ]
+
+        def get_cloud(item):
+            return float(item.get("clouds", {}).get("all", 0))
+
+        def get_temperature(item):
+            return float(item.get("main", {}).get("temp", 0))
+
+        def get_humidity(item):
+            return float(item.get("main", {}).get("humidity", 0))
+
+        def get_wind(item):
+            return float(item.get("wind", {}).get("speed", 0))
+
+        def get_rain(item):
+            rain = item.get("rain", {}) or {}
+            return float(rain.get("3h", 0))
+
+        def get_weather_code(item):
+            weather = item.get("weather", [])
+            return int(weather[0].get("id", 0)) if weather else 0
+
+        # OpenWeatherMap does not provide measured solar radiation
+        # in its free 5-day forecast. Estimate it from cloud cover,
+        # location and local time for the solar model.
+        def estimate_solar(timestamp, cloud):
+            day = timestamp.timetuple().tm_yday
+            hour = (
+                timestamp.hour
+                + timestamp.minute / 60.0
+            )
+
+            latitude = np.radians(float(lat))
+            declination = np.radians(
+                23.45 * np.sin(
+                    2 * np.pi * (284 + day) / 365.0
+                )
+            )
+
+            hour_angle = np.radians(15 * (hour - 12))
+
+            sin_altitude = (
+                np.sin(latitude) * np.sin(declination)
+                + np.cos(latitude) * np.cos(declination)
+                * np.cos(hour_angle)
+            )
+
+            if sin_altitude <= 0:
+                return 0.0, 0.0, 0.0
+
+            clear_sky = 1000.0 * sin_altitude * 0.75
+            cloud_factor = 1.0 - 0.75 * (cloud / 100.0) ** 3
+            ghi = max(0.0, clear_sky * cloud_factor)
+
+            diffuse = ghi * min(0.9, 0.15 + cloud / 125.0)
+            dni = max(0.0, ghi - diffuse)
+
+            return ghi, dni, diffuse
+
+        temperatures = [get_temperature(x) for x in entries]
+        humidities = [get_humidity(x) for x in entries]
+        winds = [get_wind(x) for x in entries]
+        clouds = [get_cloud(x) for x in entries]
+        precipitation = [get_rain(x) for x in entries]
+
+        solar_values = [
+            estimate_solar(t, c)
+            for t, c in zip(local_times, clouds)
+        ]
+
+        df = pd.DataFrame({
+            "temperature": temperatures,
+            "humidity": humidities,
+            "wind_ms": winds,
+            "cloud_cover": clouds,
+            "ghi": [x[0] for x in solar_values],
+            "dni": [x[1] for x in solar_values],
+            "diffuse": [x[2] for x in solar_values],
+            "precipitation": precipitation,
+        }, index=pd.DatetimeIndex(local_times))
+
+        # Current weather information
+        main = current_data.get("main", {})
+        wind = current_data.get("wind", {})
+        weather_list = current_data.get("weather", [])
+        current_clouds = float(
+            current_data.get("clouds", {}).get("all", 0)
+        )
+
+        current_timestamp = datetime.fromtimestamp(
+            int(current_data.get("dt", time.time())),
+            timezone.utc
+        ).replace(tzinfo=None) + timedelta(seconds=offset)
+
+        current_solar = estimate_solar(
+            current_timestamp, current_clouds
+        )
+
+        current = {
+            "temperature": float(main.get("temp", 0)),
+            "temperature_2m": float(main.get("temp", 0)),
+            "relative_humidity_2m": float(main.get("humidity", 0)),
+            "apparent_temperature": float(main.get("feels_like", 0)),
+            "wind_speed_10m": float(wind.get("speed", 0)) * 3.6,
+            "cloud_cover": current_clouds,
+            "precipitation": float(
+                (current_data.get("rain", {}) or {}).get("1h", 0)
+            ),
+            "weather_code": (
+                int(weather_list[0].get("id", 0))
+                if weather_list else 0
+            ),
+            "shortwave_radiation": current_solar[0],
+            "timezone": forecast_data.get("city", {}).get("name", ""),
+            "weather_source": "OpenWeatherMap",
+            "utc_offset_seconds": offset,
+            "requested_latitude": float(lat),
+            "requested_longitude": float(lon),
+            "resolved_latitude": float(lat),
+            "resolved_longitude": float(lon),
+            "weather_generated_at": current_timestamp.isoformat(),
+            "hourly_times": [x.isoformat() for x in local_times],
+            "hourly_temperature": temperatures,
+            "hourly_cloud": clouds,
+            "hourly_wind": [x * 3.6 for x in winds],
+            "hourly_precipitation": precipitation,
+            "hourly_weather_code": [
+                get_weather_code(x) for x in entries
+            ],
+        }
+
+        # Build daily summaries from the forecast entries.
+        daily_groups = {}
+
+        for timestamp, item in zip(local_times, entries):
+            day = timestamp.strftime("%Y-%m-%d")
+            daily_groups.setdefault(day, []).append(item)
+
+        daily_out = {
+            "time": [],
+            "weather_code": [],
+            "temperature_max": [],
+            "temperature_min": [],
+            "precipitation_sum": [],
+            "precipitation_probability_max": [],
+            "sunrise": [],
+            "sunset": [],
+        }
+
+        for day, items in sorted(daily_groups.items()):
+            temps = [get_temperature(x) for x in items]
+
+            daily_out["time"].append(day)
+            daily_out["weather_code"].append(
+                get_weather_code(items[0])
+            )
+            daily_out["temperature_max"].append(max(temps))
+            daily_out["temperature_min"].append(min(temps))
+            daily_out["precipitation_sum"].append(
+                sum(get_rain(x) for x in items)
+            )
+            daily_out["precipitation_probability_max"].append(
+                max(
+                    float(x.get("pop", 0)) * 100
+                    for x in items
+                )
+            )
+            daily_out["sunrise"].append("")
+            daily_out["sunset"].append("")
+
+        current["daily"] = daily_out
+
+        result = (df, offset, current)
+
+        with _WEATHER_CACHE_LOCK:
+            _WEATHER_CACHE[cache_key] = {
+                "saved_at": time.time(),
+                "result": result
+            }
+            _WEATHER_FAILURE_CACHE.pop(cache_key, None)
+
+        return df.copy(), offset, dict(current)
+
     except Exception as exc:
         with _WEATHER_CACHE_LOCK:
             _WEATHER_FAILURE_CACHE[cache_key] = time.time()
             cached = _WEATHER_CACHE.get(cache_key)
+
             if cached and time.time() - cached["saved_at"] <= _WEATHER_CACHE_STALE_TTL:
                 old = cached["result"]
                 return old[0].copy(), old[1], dict(old[2])
-        raise exc
 
-    h = data["hourly"]
-    idx = pd.to_datetime(h["time"])
-    df = pd.DataFrame({
-        "temperature": np.asarray(h["temperature_2m"], dtype=float),
-        "humidity": np.asarray(h["relative_humidity_2m"], dtype=float),
-        "wind_ms": np.asarray(h["wind_speed_10m"], dtype=float) / 3.6,
-        "cloud_cover": np.asarray(h["cloud_cover"], dtype=float),
-        "ghi": np.asarray(h["shortwave_radiation"], dtype=float),
-        "dni": np.asarray(h["direct_normal_irradiance"], dtype=float),
-        "diffuse": np.asarray(h["diffuse_radiation"], dtype=float),
-        "precipitation": np.asarray(h["precipitation"], dtype=float),
-    }, index=idx)
-    daily = data.get("daily", {}) or {}
-    current = data.get("current", {}) or {}
-    # Open-Meteo returns hourly values from the start of the local day.
-    # The current object is the actual current forecast hour, so the Home page
-    # must not use hourly[0] as if it were "now".
-    daily_out = {
-        "time": daily.get("time", []),
-        "weather_code": daily.get("weather_code", []),
-        "temperature_max": daily.get("temperature_2m_max", []),
-        "temperature_min": daily.get("temperature_2m_min", []),
-        "precipitation_sum": daily.get("precipitation_sum", []),
-        "precipitation_probability_max": daily.get("precipitation_probability_max", []),
-        "sunrise": daily.get("sunrise", []),
-        "sunset": daily.get("sunset", []),
-    }
-    current["timezone"] = data.get("timezone", "")
-    current["weather_source"] = "Open-Meteo Best Match"
-    current["utc_offset_seconds"] = int(data.get("utc_offset_seconds", 0))
-    current["requested_latitude"] = float(lat)
-    current["requested_longitude"] = float(lon)
-    current["resolved_latitude"] = float(data.get("latitude", lat))
-    current["resolved_longitude"] = float(data.get("longitude", lon))
-    current["weather_generated_at"] = current.get("time", "")
-    current["hourly_times"] = [str(x) for x in h["time"]]
-    current["hourly_temperature"] = [float(x) for x in h["temperature_2m"]]
-    current["hourly_cloud"] = [float(x) for x in h["cloud_cover"]]
-    current["hourly_wind"] = [float(x) for x in h["wind_speed_10m"]]
-    current["hourly_precipitation"] = [float(x) for x in h["precipitation"]]
-    current["hourly_weather_code"] = [int(x) for x in h.get("weather_code", [0] * len(h["time"]))]
+        raise RuntimeError(
+            "OpenWeatherMap weather fetch failed: " + str(exc)
+        ) from exc
 
-    # shortwave_radiation is an hourly Open-Meteo variable, not a supported
-    # current variable. Derive the current solar-radiation value from the
-    # hourly forecast point matching the current local forecast hour.
-    hourly_solar = [float(x) for x in h.get("shortwave_radiation", [])]
-    current_time = str(current.get("time", ""))
-    if hourly_solar and current_time and h.get("time"):
-        try:
-            current_hour = pd.Timestamp(current_time).floor("h")
-            hourly_index = pd.to_datetime(h["time"])
-            matching = np.where(hourly_index == current_hour)[0]
-            if len(matching):
-                solar_index = int(matching[0])
-            else:
-                solar_index = int(np.argmin(np.abs(hourly_index - current_hour)))
-            current["shortwave_radiation"] = hourly_solar[solar_index]
-        except Exception:
-            current["shortwave_radiation"] = 0.0
-    else:
-        current["shortwave_radiation"] = 0.0
-
-    current["daily"] = daily_out
-    result = (df, int(data.get("utc_offset_seconds", 0)), current)
-    with _WEATHER_CACHE_LOCK:
-        _WEATHER_CACHE[cache_key] = {"saved_at": time.time(), "result": result}
-        _WEATHER_FAILURE_CACHE.pop(cache_key, None)
-    return df.copy(), result[1], dict(current)
 
 
 def search_places(query):
