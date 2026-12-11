@@ -258,6 +258,17 @@ def hours_of(day):
 
 
 
+def to_wmo(owm_id):
+    """Convert an OpenWeatherMap condition id to the codes the pages understand."""
+    i = int(owm_id)
+    if 200 <= i < 300: return 95
+    if 300 <= i < 400: return 53
+    if 500 <= i < 600: return 80 if i >= 520 else (61 if i == 500 else (63 if i == 501 else 65))
+    if 600 <= i < 700: return 73
+    if 700 <= i < 800: return 45
+    return {800: 0, 801: 1, 802: 2}.get(i, 3)
+
+
 def fetch_weather_forecast(lat, lon):
     """Fetch current weather and 5-day forecast from OpenWeatherMap."""
     cache_key = (round(float(lat), 3), round(float(lon), 3))
@@ -310,7 +321,8 @@ def fetch_weather_forecast(lat, lon):
         common = {
             "lat": float(lat),
             "lon": float(lon),
-            "appid": api_key
+            "appid": api_key,
+            "units": "metric"
         }
 
         query = urllib.parse.urlencode(common)
@@ -360,7 +372,7 @@ def fetch_weather_forecast(lat, lon):
 
         def get_weather_code(item):
             weather = item.get("weather", [])
-            return int(weather[0].get("id", 0)) if weather else 0
+            return to_wmo(weather[0].get("id", 800)) if weather else 0
 
         # OpenWeatherMap does not provide measured solar radiation
         # in its free 5-day forecast. Estimate it from cloud cover,
@@ -421,6 +433,11 @@ def fetch_weather_forecast(lat, lon):
             "precipitation": precipitation,
         }, index=pd.DatetimeIndex(local_times))
 
+        # The free forecast has one row every 3 hours; the app needs one per hour.
+        three_hour_rain = df["precipitation"]
+        df = df.reindex(pd.date_range(df.index[0], df.index[-1], freq="h")).interpolate()
+        df["precipitation"] = (three_hour_rain / 3).reindex(df.index).ffill()
+
         # Current weather information
         main = current_data.get("main", {})
         wind = current_data.get("wind", {})
@@ -449,11 +466,12 @@ def fetch_weather_forecast(lat, lon):
                 (current_data.get("rain", {}) or {}).get("1h", 0)
             ),
             "weather_code": (
-                int(weather_list[0].get("id", 0))
+                to_wmo(weather_list[0].get("id", 800))
                 if weather_list else 0
             ),
             "shortwave_radiation": current_solar[0],
             "timezone": forecast_data.get("city", {}).get("name", ""),
+            "time": current_timestamp.isoformat(),
             "weather_source": "OpenWeatherMap",
             "utc_offset_seconds": offset,
             "requested_latitude": float(lat),
@@ -651,7 +669,7 @@ def generation_for(day, loc, horizon=24):
     situation_counts = sub.apply(_weather_situation, axis=1).value_counts()
     situation = str(situation_counts.index[0]) if len(situation_counts) else "Unknown"
 
-    mode = ("Live 24/48-hour forecast: current location + Open-Meteo weather + installed plant capacity. "
+    mode = ("Live 24/48-hour forecast: current location + OpenWeatherMap weather + installed plant capacity. "
             "No historical generation data from this plant is required.")
     band_note = ("Range is an engineering uncertainty band of ±15% around the weather-driven estimate. "
                  "It is an assumption, not an accuracy score from this plant's historical readings.")
