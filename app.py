@@ -1273,4 +1273,3 @@ def consumption():
     ctx["plan_ready"] = True
     plan = {a["key"]: {"name": a["name"], "watts": a["watts"], "hours": a["hours"],
                        "essential": a["essential"], "energy_kwh": a["energy"]} for a in appliances}
-    w
